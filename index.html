@@ -67,6 +67,9 @@
   .status-word { font-size: 2.2rem; font-weight: 700; }
   .status-word.recording { color: var(--rec); }
   .status-timer { font-size: 1.4rem; margin-top: 8px; font-variant-numeric: tabular-nums; color: var(--muted); }
+  .preview { width: 100%; aspect-ratio: 4 / 3; max-height: 34vh; object-fit: cover; background: #0b1722; border-radius: 14px; margin-bottom: 12px; }
+  .msg { color: var(--rec); min-height: 1.2rem; margin-bottom: 8px; text-align: center; }
+  .saved { display: block; text-align: center; margin-bottom: 12px; font-weight: 700; color: var(--accent); }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -98,10 +101,13 @@
   <div class="phones">
     <h3>Phones connected</h3>
     <div id="phone-list">
-      <div class="empty">No phones yet. They will appear here when they join.</div>
+      <div class="empty">No phones yet. They appear here when they join.</div>
     </div>
   </div>
 
+  <video id="preview" class="preview" autoplay muted playsinline></video>
+  <div class="msg" id="host-msg"></div>
+  <a class="saved hidden" id="host-saved">Save the video</a>
   <div class="timer" id="host-timer"></div>
   <button class="btn" id="btn-start">Start recording</button>
 </section>
@@ -130,17 +136,31 @@
     <div class="status-timer" id="status-timer"></div>
     <p class="sub" id="status-note">Keep this screen open. Recording starts when the host taps Start.</p>
   </div>
-  <button class="btn alt hidden" id="btn-manual-stop">Stop recording</button>
+  <div class="msg" id="join-msg"></div>
+  <a class="saved hidden" id="audio-saved">Save the audio</a>
+  <button class="btn alt hidden" id="btn-manual">Stop recording</button>
   <button class="link" id="btn-leave">Leave session</button>
 </section>
 
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
 <script>
+  // ---------- Supabase (the link between phones) ----------
+  const SUPABASE_URL = 'https://mhwrxxeyvodjuebhlxmk.supabase.co';
+  const SUPABASE_KEY = 'sb_publishable_ug5QS7EikX-p45qJzufwHQ_nKeA6eec'; // public key, safe in the app
+  const sb = window.supabase ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : null;
+  const myId = Math.random().toString(36).slice(2, 10);
+
   // ---------- Screen switching ----------
   function show(id) {
     document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
     document.getElementById(id).classList.add('active');
   }
-  document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', () => show('home')));
+  document.querySelectorAll('[data-back]').forEach(b => b.addEventListener('click', () => {
+    if (hostRecording) return; // stop the recording first
+    closeCamera();
+    closeHostChannel();
+    show('home');
+  }));
 
   // ---------- Helpers ----------
   const fmt = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(s % 60).padStart(2, '0');
@@ -159,48 +179,270 @@
       clear() { clearInterval(t); el.textContent = ''; }
     };
   }
+  function pickType(types) {
+    return types.find(t => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  }
+  function showFile(linkEl, blob, name) {
+    if (linkEl.dataset.url) URL.revokeObjectURL(linkEl.dataset.url);
+    const url = URL.createObjectURL(blob);
+    linkEl.dataset.url = url;
+    linkEl.href = url;
+    linkEl.download = name;
+    linkEl.classList.remove('hidden');
+  }
+  let wakeLock = null;
+  async function keepAwake() { try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {} }
+  function letSleep() { try { if (wakeLock) wakeLock.release(); } catch (e) {} wakeLock = null; }
 
-  // ---------- Host ----------
+  // ---------- Host: camera + video recording ----------
   const hostTimer = makeTimer(document.getElementById('host-timer'));
   const startBtn = document.getElementById('btn-start');
-  let hostRecording = false;
+  const hostMsg = document.getElementById('host-msg');
+  const hostSaved = document.getElementById('host-saved');
+  const phoneList = document.getElementById('phone-list');
+  let hostStream = null, hostRecorder = null, hostChunks = [], hostStartedAt = 0, hostRecording = false;
+  let hostChannel = null;
 
-  document.getElementById('btn-host').addEventListener('click', () => {
-    document.getElementById('host-code').textContent = makeCode();
+  async function openCamera() {
+    if (hostStream) return true;
+    try {
+      hostStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user' },
+        audio: { echoCancellation: false, noiseSuppression: false }
+      });
+      document.getElementById('preview').srcObject = hostStream;
+      hostMsg.textContent = '';
+      return true;
+    } catch (e) {
+      hostMsg.textContent = 'Allow camera and microphone access to record.';
+      return false;
+    }
+  }
+  function closeCamera() {
+    if (hostRecording) return;
+    if (hostStream) hostStream.getTracks().forEach(t => t.stop());
+    hostStream = null;
+    document.getElementById('preview').srcObject = null;
+  }
+
+  // Host side of the session: shows who has joined
+  const stateLabels = { ready: 'Ready', recording: 'Recording', saved: 'Saved on phone' };
+  function renderPhones() {
+    if (!hostChannel) return;
+    const guests = [];
+    Object.values(hostChannel.presenceState()).forEach(list =>
+      list.forEach(p => { if (p.role === 'guest') guests.push(p); }));
+    phoneList.textContent = '';
+    if (!guests.length) {
+      const d = document.createElement('div');
+      d.className = 'empty';
+      d.textContent = 'No phones yet. They appear here when they join.';
+      phoneList.appendChild(d);
+      return;
+    }
+    guests.forEach(g => {
+      const row = document.createElement('div');
+      row.className = 'phone-row';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      const label = document.createElement('span');
+      label.textContent = g.name + ' · ' + (stateLabels[g.state] || 'Ready');
+      row.append(dot, label);
+      phoneList.appendChild(row);
+    });
+  }
+  function openHostChannel(code) {
+    closeHostChannel();
+    if (!sb) { hostMsg.textContent = 'No internet. Connect to Wi-Fi or data to host.'; return; }
+    hostChannel = sb.channel('phonecast-' + code, { config: { presence: { key: myId } } });
+    hostChannel
+      .on('presence', { event: 'sync' }, renderPhones)
+      .subscribe(async status => {
+        if (status === 'SUBSCRIBED') await hostChannel.track({ role: 'host', name: 'Host' });
+      });
+  }
+  function closeHostChannel() {
+    if (hostChannel && sb) sb.removeChannel(hostChannel);
+    hostChannel = null;
+    renderPhones();
+  }
+
+  document.getElementById('btn-host').addEventListener('click', async () => {
+    const code = makeCode();
+    document.getElementById('host-code').textContent = code;
+    hostSaved.classList.add('hidden');
+    hostTimer.clear();
     show('host');
+    openHostChannel(code);
+    await openCamera();
   });
 
-  startBtn.addEventListener('click', () => {
-    hostRecording = !hostRecording;
-    if (hostRecording) {
+  startBtn.addEventListener('click', async () => {
+    if (!hostRecording) {
+      if (!(await openCamera())) return;
+      const mime = pickType(['video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']);
+      hostChunks = [];
+      hostRecorder = new MediaRecorder(hostStream, mime ? { mimeType: mime } : undefined);
+      hostRecorder.ondataavailable = e => { if (e.data.size) hostChunks.push(e.data); };
+      hostRecorder.onstop = () => {
+        const type = hostRecorder.mimeType || 'video/webm';
+        const ext = type.includes('mp4') ? 'mp4' : 'webm';
+        showFile(hostSaved, new Blob(hostChunks, { type }), 'phonecast-video.' + ext);
+      };
+      hostSaved.classList.add('hidden');
+      hostRecorder.start(1000);
+      hostStartedAt = Date.now(); // used later to line up the other phones
+      hostRecording = true;
       startBtn.textContent = 'Stop recording';
       startBtn.classList.add('rec');
       hostTimer.start();
-      // TODO: start camera + mic, send start signal to all phones
+      keepAwake();
+      if (hostChannel) hostChannel.send({ type: 'broadcast', event: 'start', payload: { hostTime: hostStartedAt } });
     } else {
+      hostRecorder.stop();
+      hostRecording = false;
       startBtn.textContent = 'Start recording';
       startBtn.classList.remove('rec');
       hostTimer.stop();
-      // TODO: send stop signal, wait for uploads, then merge
+      letSleep();
+      if (hostChannel) hostChannel.send({ type: 'broadcast', event: 'stop', payload: {} });
+      // TODO: wait for uploads from the other phones, then merge
     }
   });
 
-  // ---------- Join ----------
+  // ---------- Join: enter code ----------
+  const connectBtn = document.getElementById('btn-connect');
+  const joinErr = document.getElementById('join-error');
   document.getElementById('btn-join').addEventListener('click', () => show('join'));
 
-  document.getElementById('btn-connect').addEventListener('click', () => {
+  connectBtn.addEventListener('click', async () => {
     const name = document.getElementById('join-name').value.trim();
     const code = document.getElementById('join-code').value.trim().toUpperCase();
-    const err = document.getElementById('join-error');
-    if (!name) { err.textContent = 'Enter your name so the host can see who you are.'; return; }
-    if (code.length !== 6) { err.textContent = 'The code has 6 characters.'; return; }
-    err.textContent = '';
-    // TODO: connect to the session with this code
-    show('status');
+    if (!name) { joinErr.textContent = 'Enter your name so the host can see who you are.'; return; }
+    if (code.length !== 6) { joinErr.textContent = 'The code has 6 characters.'; return; }
+    if (!sb) { joinErr.textContent = 'No internet. Connect to Wi-Fi or data to join.'; return; }
+    joinErr.textContent = '';
+    connectBtn.disabled = true;
+    connectBtn.textContent = 'Joining…';
+    const ok = await joinSession(code, name);
+    connectBtn.disabled = false;
+    connectBtn.textContent = 'Join';
+    if (ok) {
+      resetStatus();
+      show('status');
+    }
   });
 
-  document.getElementById('btn-leave').addEventListener('click', () => show('home'));
+  // ---------- Join: local audio recording, controlled by the host ----------
+  const statusWord = document.getElementById('status-word');
+  const statusNote = document.getElementById('status-note');
+  const joinTimer = makeTimer(document.getElementById('status-timer'));
+  const manualBtn = document.getElementById('btn-manual');
+  const joinMsg = document.getElementById('join-msg');
+  const audioSaved = document.getElementById('audio-saved');
+  let micStream = null, micRecorder = null, micChunks = [], micStartedAt = 0, hostTimeAtStart = 0, micRecording = false;
+  let guestChannel = null, guestName = '';
+
+  function resetStatus() {
+    statusWord.textContent = 'Waiting for host';
+    statusWord.classList.remove('recording');
+    statusNote.textContent = 'Keep this screen open. Recording starts when the host taps Start.';
+    joinTimer.clear();
+    joinMsg.textContent = '';
+    audioSaved.classList.add('hidden');
+    manualBtn.classList.add('hidden');
+  }
+  function setGuestState(state) {
+    if (guestChannel) guestChannel.track({ role: 'guest', name: guestName, state });
+  }
+
+  async function joinSession(code, name) {
+    guestName = name;
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: false, noiseSuppression: false }
+      });
+    } catch (e) {
+      joinErr.textContent = 'Allow microphone access to join.';
+      return false;
+    }
+    return new Promise(resolve => {
+      let settled = false;
+      guestChannel = sb.channel('phonecast-' + code, { config: { presence: { key: myId } } });
+      guestChannel
+        .on('presence', { event: 'sync' }, () => {
+          if (settled) return;
+          const hasHost = Object.values(guestChannel.presenceState())
+            .some(list => list.some(p => p.role === 'host'));
+          if (hasHost) { settled = true; resolve(true); }
+        })
+        .on('broadcast', { event: 'start' }, ({ payload }) => startMic(payload))
+        .on('broadcast', { event: 'stop' }, () => stopMic())
+        .subscribe(async status => {
+          if (status === 'SUBSCRIBED') await guestChannel.track({ role: 'guest', name, state: 'ready' });
+        });
+      setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        leaveSession();
+        joinErr.textContent = 'No session found with that code. Check it with the host.';
+        resolve(false);
+      }, 6000);
+    });
+  }
+
+  function startMic(payload) {
+    if (micRecording || !micStream) return;
+    const mime = pickType(['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4']);
+    micChunks = [];
+    micRecorder = new MediaRecorder(micStream, mime ? { mimeType: mime } : undefined);
+    micRecorder.ondataavailable = e => { if (e.data.size) micChunks.push(e.data); };
+    micRecorder.onstop = () => {
+      const type = micRecorder.mimeType || 'audio/webm';
+      const ext = type.includes('mp4') ? 'm4a' : 'webm';
+      showFile(audioSaved, new Blob(micChunks, { type }), 'phonecast-audio-' + guestName + '.' + ext);
+    };
+    micRecorder.start(1000);
+    micStartedAt = Date.now();
+    hostTimeAtStart = payload && payload.hostTime ? payload.hostTime : 0; // for syncing later
+    micRecording = true;
+    statusWord.textContent = 'Recording';
+    statusWord.classList.add('recording');
+    statusNote.textContent = 'Your voice is being saved on this phone.';
+    manualBtn.classList.remove('hidden');
+    audioSaved.classList.add('hidden');
+    joinTimer.start();
+    keepAwake();
+    setGuestState('recording');
+  }
+
+  function stopMic() {
+    if (!micRecording) return;
+    micRecorder.stop();
+    micRecording = false;
+    statusWord.textContent = 'Saved on this phone';
+    statusWord.classList.remove('recording');
+    statusNote.textContent = 'Uploading to the host comes next.';
+    manualBtn.classList.add('hidden');
+    joinTimer.stop();
+    letSleep();
+    setGuestState('saved');
+  }
+
+  function leaveSession() {
+    if (guestChannel && sb) sb.removeChannel(guestChannel);
+    guestChannel = null;
+    if (micStream) micStream.getTracks().forEach(t => t.stop());
+    micStream = null;
+    letSleep();
+  }
+
+  manualBtn.addEventListener('click', stopMic); // backup if the stop signal never arrives
+  document.getElementById('btn-leave').addEventListener('click', () => {
+    if (micRecording) return; // stop first so audio isn't lost
+    leaveSession();
+    show('home');
+  });
 </script>
 </body>
 </html>
-
