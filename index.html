@@ -109,6 +109,9 @@
   <div class="msg" id="host-msg"></div>
   <a class="saved hidden" id="host-saved">Save the video</a>
   <div id="host-files"></div>
+  <button class="btn alt hidden" id="btn-merge">Merge audio into video</button>
+  <p class="sub" id="merge-msg" style="text-align:center;margin-bottom:8px"></p>
+  <a class="saved hidden" id="host-merged">Save the merged video</a>
   <div class="timer" id="host-timer"></div>
   <button class="btn" id="btn-start">Start recording</button>
 </section>
@@ -204,6 +207,7 @@
   let hostStream = null, hostRecorder = null, hostChunks = [], hostStartedAt = 0, hostRecording = false;
   let hostChannel = null;
   let guestFiles = {}; // audio received from guests, by phone id
+  let hostVideo = null; // { blob, ext } of the finished video
 
   async function openCamera() {
     if (hostStream) return true;
@@ -290,10 +294,16 @@
       hostRecorder.onstop = () => {
         const type = hostRecorder.mimeType || 'video/webm';
         const ext = type.includes('mp4') ? 'mp4' : 'webm';
-        showFile(hostSaved, new Blob(hostChunks, { type }), 'phonecast-video.' + ext);
+        const blob = new Blob(hostChunks, { type });
+        hostVideo = { blob, ext };
+        showFile(hostSaved, blob, 'phonecast-video.' + ext);
+        updateMerge();
       };
       hostSaved.classList.add('hidden');
       guestFiles = {};
+      hostVideo = null;
+      document.getElementById('host-merged').classList.add('hidden');
+      document.getElementById('merge-msg').textContent = '';
       renderFiles();
       hostRecorder.start(1000);
       hostStartedAt = Date.now(); // used later to line up the other phones
@@ -328,6 +338,7 @@
       box.appendChild(a);
     });
     renderPhones();
+    updateMerge();
   }
   async function onGuestUploaded(p) {
     if (!p || !p.path) return;
@@ -342,6 +353,95 @@
     }
     hostMsg.textContent = 'Could not fetch the audio from ' + p.name + '.';
   }
+
+  // ---------- Host: merge guest audio into the video (FFmpeg, runs on this phone) ----------
+  const mergeBtn = document.getElementById('btn-merge');
+  const mergeMsg = document.getElementById('merge-msg');
+  const mergedLink = document.getElementById('host-merged');
+  let ffmpeg = null, merging = false;
+
+  function updateMerge() {
+    const ready = !hostRecording && hostVideo && Object.keys(guestFiles).length > 0;
+    mergeBtn.classList.toggle('hidden', !ready);
+  }
+  function loadScript(url) {
+    return new Promise((resolve, reject) => {
+      const el = document.createElement('script');
+      el.src = url; el.onload = resolve; el.onerror = () => reject(new Error('Could not load ' + url));
+      document.head.appendChild(el);
+    });
+  }
+  async function loadFFmpeg() {
+    if (ffmpeg) return ffmpeg;
+    const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd';
+    const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd';
+    await loadScript(ffBase + '/ffmpeg.js');
+    await loadScript('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/umd/index.js');
+    const U = window.FFmpegUtil;
+    const f = new window.FFmpegWASM.FFmpeg();
+    await f.load({
+      coreURL: await U.toBlobURL(coreBase + '/ffmpeg-core.js', 'text/javascript'),
+      wasmURL: await U.toBlobURL(coreBase + '/ffmpeg-core.wasm', 'application/wasm'),
+      classWorkerURL: await U.toBlobURL(ffBase + '/814.ffmpeg.js', 'text/javascript')
+    });
+    ffmpeg = f;
+    return f;
+  }
+
+  mergeBtn.addEventListener('click', async () => {
+    if (merging || !hostVideo) return;
+    merging = true;
+    mergeBtn.disabled = true;
+    mergedLink.classList.add('hidden');
+    try {
+      mergeMsg.textContent = 'Loading the merge tool (first time takes a minute)…';
+      const f = await loadFFmpeg();
+      const U = window.FFmpegUtil;
+      f.on('progress', ({ progress }) => {
+        if (progress >= 0 && progress <= 1) mergeMsg.textContent = 'Merging… ' + Math.round(progress * 100) + '%';
+      });
+
+      const vname = 'video.' + hostVideo.ext;
+      await f.writeFile(vname, await U.fetchFile(hostVideo.blob));
+      const guests = Object.values(guestFiles);
+      const args = ['-i', vname];
+      for (let i = 0; i < guests.length; i++) {
+        const gname = 'g' + i + '.' + guests[i].ext;
+        await f.writeFile(gname, await U.fetchFile(guests[i].blob));
+        args.push('-i', gname);
+      }
+
+      // Line each guest up with the host recording using when each phone started
+      const norm = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono';
+      let filter = '[0:a]' + norm + '[h];';
+      const labels = ['[h]'];
+      let maxSkew = 0;
+      guests.forEach((g, i) => {
+        const off = Math.round(g.startedAt - hostStartedAt); // milliseconds
+        maxSkew = Math.max(maxSkew, Math.abs(off));
+        if (off >= 0) filter += '[' + (i + 1) + ':a]' + norm + ',adelay=' + off + '[g' + i + '];';
+        else filter += '[' + (i + 1) + ':a]' + norm + ',atrim=start=' + (-off / 1000).toFixed(3) + ',asetpts=PTS-STARTPTS[g' + i + '];';
+        labels.push('[g' + i + ']');
+      });
+      filter += labels.join('') + 'amix=inputs=' + labels.length + ':duration=first:dropout_transition=0:normalize=0[aout]';
+
+      const mp4 = hostVideo.ext === 'mp4';
+      const out = mp4 ? 'out.mp4' : 'out.webm';
+      const audioCodec = mp4 ? ['-c:a', 'aac'] : ['-c:a', 'libopus'];
+      await f.exec([...args, '-filter_complex', filter, '-map', '0:v', '-map', '[aout]', '-c:v', 'copy', ...audioCodec, '-b:a', '128k', out]);
+
+      const data = await f.readFile(out);
+      showFile(mergedLink, new Blob([data.buffer], { type: mp4 ? 'video/mp4' : 'video/webm' }), 'phonecast-merged.' + (mp4 ? 'mp4' : 'webm'));
+      mergeMsg.textContent = maxSkew > 1500
+        ? 'Done, but the phone clocks differ by about ' + (maxSkew / 1000).toFixed(1) + ' s, so the audio may be slightly off. Clock sync will fix this.'
+        : 'Done. Your merged video is ready.';
+    } catch (e) {
+      mergeMsg.textContent = 'The merge failed. Your video and audio files are still saved above.';
+      console.error(e);
+    }
+    merging = false;
+    mergeBtn.disabled = false;
+  });
 
   // ---------- Join: enter code ----------
   const connectBtn = document.getElementById('btn-connect');
