@@ -108,6 +108,7 @@
   <video id="preview" class="preview" autoplay muted playsinline></video>
   <div class="msg" id="host-msg"></div>
   <a class="saved hidden" id="host-saved">Save the video</a>
+  <div id="host-files"></div>
   <div class="timer" id="host-timer"></div>
   <button class="btn" id="btn-start">Start recording</button>
 </section>
@@ -202,6 +203,7 @@
   const phoneList = document.getElementById('phone-list');
   let hostStream = null, hostRecorder = null, hostChunks = [], hostStartedAt = 0, hostRecording = false;
   let hostChannel = null;
+  let guestFiles = {}; // audio received from guests, by phone id
 
   async function openCamera() {
     if (hostStream) return true;
@@ -226,7 +228,7 @@
   }
 
   // Host side of the session: shows who has joined
-  const stateLabels = { ready: 'Ready', recording: 'Recording', saved: 'Saved on phone' };
+  const stateLabels = { ready: 'Ready', recording: 'Recording', saved: 'Saved on phone', uploading: 'Uploading…', uploaded: 'Sent to host' };
   function renderPhones() {
     if (!hostChannel) return;
     const guests = [];
@@ -246,7 +248,7 @@
       const dot = document.createElement('span');
       dot.className = 'dot';
       const label = document.createElement('span');
-      label.textContent = g.name + ' · ' + (stateLabels[g.state] || 'Ready');
+      label.textContent = g.name + ' · ' + (guestFiles[g.id] ? 'Audio received' : (stateLabels[g.state] || 'Ready'));
       row.append(dot, label);
       phoneList.appendChild(row);
     });
@@ -257,6 +259,7 @@
     hostChannel = sb.channel('phonecast-' + code, { config: { presence: { key: myId } } });
     hostChannel
       .on('presence', { event: 'sync' }, renderPhones)
+      .on('broadcast', { event: 'uploaded' }, ({ payload }) => onGuestUploaded(payload))
       .subscribe(async status => {
         if (status === 'SUBSCRIBED') await hostChannel.track({ role: 'host', name: 'Host' });
       });
@@ -290,6 +293,8 @@
         showFile(hostSaved, new Blob(hostChunks, { type }), 'phonecast-video.' + ext);
       };
       hostSaved.classList.add('hidden');
+      guestFiles = {};
+      renderFiles();
       hostRecorder.start(1000);
       hostStartedAt = Date.now(); // used later to line up the other phones
       hostRecording = true;
@@ -309,6 +314,34 @@
       // TODO: wait for uploads from the other phones, then merge
     }
   });
+
+  // Host: fetch each guest's audio from Supabase once they upload it
+  function renderFiles() {
+    const box = document.getElementById('host-files');
+    box.textContent = '';
+    Object.values(guestFiles).forEach(f => {
+      const a = document.createElement('a');
+      a.className = 'saved';
+      a.href = URL.createObjectURL(f.blob);
+      a.download = 'phonecast-audio-' + f.name + '.' + f.ext;
+      a.textContent = 'Save ' + f.name + '’s audio';
+      box.appendChild(a);
+    });
+    renderPhones();
+  }
+  async function onGuestUploaded(p) {
+    if (!p || !p.path) return;
+    for (let i = 0; i < 6; i++) {
+      const { data, error } = await sb.storage.from('recordings').download(p.path);
+      if (!error && data) {
+        guestFiles[p.id] = { ...p, blob: data };
+        renderFiles();
+        return;
+      }
+      await new Promise(r => setTimeout(r, 3000));
+    }
+    hostMsg.textContent = 'Could not fetch the audio from ' + p.name + '.';
+  }
 
   // ---------- Join: enter code ----------
   const connectBtn = document.getElementById('btn-connect');
@@ -341,7 +374,7 @@
   const joinMsg = document.getElementById('join-msg');
   const audioSaved = document.getElementById('audio-saved');
   let micStream = null, micRecorder = null, micChunks = [], micStartedAt = 0, hostTimeAtStart = 0, micRecording = false;
-  let guestChannel = null, guestName = '';
+  let guestChannel = null, guestName = '', guestCode = '', micStoppedAt = 0, uploading = false;
 
   function resetStatus() {
     statusWord.textContent = 'Waiting for host';
@@ -353,11 +386,12 @@
     manualBtn.classList.add('hidden');
   }
   function setGuestState(state) {
-    if (guestChannel) guestChannel.track({ role: 'guest', name: guestName, state });
+    if (guestChannel) guestChannel.track({ role: 'guest', id: myId, name: guestName, state });
   }
 
   async function joinSession(code, name) {
     guestName = name;
+    guestCode = code;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false }
@@ -379,7 +413,7 @@
         .on('broadcast', { event: 'start' }, ({ payload }) => startMic(payload))
         .on('broadcast', { event: 'stop' }, () => stopMic())
         .subscribe(async status => {
-          if (status === 'SUBSCRIBED') await guestChannel.track({ role: 'guest', name, state: 'ready' });
+          if (status === 'SUBSCRIBED') await guestChannel.track({ role: 'guest', id: myId, name, state: 'ready' });
         });
       setTimeout(() => {
         if (settled) return;
@@ -400,7 +434,9 @@
     micRecorder.onstop = () => {
       const type = micRecorder.mimeType || 'audio/webm';
       const ext = type.includes('mp4') ? 'm4a' : 'webm';
-      showFile(audioSaved, new Blob(micChunks, { type }), 'phonecast-audio-' + guestName + '.' + ext);
+      const blob = new Blob(micChunks, { type });
+      showFile(audioSaved, blob, 'phonecast-audio-' + guestName + '.' + ext); // local backup
+      uploadAudio(blob, type, ext);
     };
     micRecorder.start(1000);
     micStartedAt = Date.now();
@@ -418,15 +454,41 @@
 
   function stopMic() {
     if (!micRecording) return;
+    micStoppedAt = Date.now();
     micRecorder.stop();
     micRecording = false;
     statusWord.textContent = 'Saved on this phone';
     statusWord.classList.remove('recording');
-    statusNote.textContent = 'Uploading to the host comes next.';
+    statusNote.textContent = 'Sending your audio to the host…';
     manualBtn.classList.add('hidden');
     joinTimer.stop();
     letSleep();
     setGuestState('saved');
+  }
+
+  // Upload to Supabase Storage, retrying until it works (audio stays on this phone meanwhile)
+  async function uploadAudio(blob, type, ext) {
+    uploading = true;
+    setGuestState('uploading');
+    statusWord.textContent = 'Uploading…';
+    const path = guestCode + '/' + hostTimeAtStart + '/' + myId + '.' + ext;
+    while (true) {
+      try {
+        const { error } = await sb.storage.from('recordings')
+          .upload(path, blob, { contentType: type.split(';')[0], upsert: true });
+        if (!error) break;
+      } catch (e) {}
+      statusNote.textContent = 'No connection. Your audio is safe on this phone. Retrying…';
+      await new Promise(r => setTimeout(r, 5000));
+    }
+    uploading = false;
+    statusWord.textContent = 'Sent to host';
+    statusNote.textContent = 'All done. You can leave now.';
+    setGuestState('uploaded');
+    if (guestChannel) guestChannel.send({
+      type: 'broadcast', event: 'uploaded',
+      payload: { id: myId, name: guestName, path, ext, hostTime: hostTimeAtStart, startedAt: micStartedAt, stoppedAt: micStoppedAt }
+    });
   }
 
   function leaveSession() {
@@ -440,6 +502,7 @@
   manualBtn.addEventListener('click', stopMic); // backup if the stop signal never arrives
   document.getElementById('btn-leave').addEventListener('click', () => {
     if (micRecording) return; // stop first so audio isn't lost
+    if (uploading) { joinMsg.textContent = 'Wait for the upload to finish.'; return; }
     leaveSession();
     show('home');
   });
