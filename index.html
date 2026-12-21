@@ -70,6 +70,12 @@
   .preview { width: 100%; aspect-ratio: 4 / 3; max-height: 34vh; object-fit: cover; background: #0b1722; border-radius: 14px; margin-bottom: 12px; }
   .msg { color: var(--rec); min-height: 1.2rem; margin-bottom: 8px; text-align: center; }
   .saved { display: block; text-align: center; margin-bottom: 12px; font-weight: 700; color: var(--accent); }
+  .preview-wrap { position: relative; }
+  .flip {
+    position: absolute; right: 10px; bottom: 22px; border: 0; border-radius: 999px;
+    padding: 10px 14px; font: inherit; font-weight: 700; font-size: 0.95rem;
+    background: rgba(255,255,255,0.9); color: var(--ink); cursor: pointer;
+  }
   .hidden { display: none !important; }
 </style>
 </head>
@@ -105,7 +111,10 @@
     </div>
   </div>
 
-  <video id="preview" class="preview" autoplay muted playsinline></video>
+  <div class="preview-wrap">
+    <video id="preview" class="preview" autoplay muted playsinline></video>
+    <button class="flip" id="btn-flip" type="button">Switch camera</button>
+  </div>
   <div class="msg" id="host-msg"></div>
   <a class="saved hidden" id="host-saved">Save the video</a>
   <div id="host-files"></div>
@@ -204,6 +213,7 @@
   const hostMsg = document.getElementById('host-msg');
   const hostSaved = document.getElementById('host-saved');
   const phoneList = document.getElementById('phone-list');
+  let facing = 'user'; // 'user' = front camera, 'environment' = back camera
   let hostStream = null, hostRecorder = null, hostChunks = [], hostStartedAt = 0, hostRecording = false;
   let hostChannel = null;
   let guestFiles = {}; // audio received from guests, by phone id
@@ -213,7 +223,7 @@
     if (hostStream) return true;
     try {
       hostStream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'user' },
+        video: { facingMode: { ideal: facing } },
         audio: { echoCancellation: false, noiseSuppression: false }
       });
       document.getElementById('preview').srcObject = hostStream;
@@ -361,6 +371,20 @@
     }
     hostMsg.textContent = 'Could not fetch the audio from ' + p.name + '.';
   }
+
+  // Switch between the front and back camera (not while recording)
+  document.getElementById('btn-flip').addEventListener('click', async () => {
+    if (hostRecording) { hostMsg.textContent = 'Stop recording before switching cameras.'; return; }
+    const previous = facing;
+    facing = facing === 'user' ? 'environment' : 'user';
+    if (hostStream) hostStream.getTracks().forEach(t => t.stop());
+    hostStream = null;
+    if (!(await openCamera())) {
+      facing = previous; // that camera isn't available, go back
+      await openCamera();
+      hostMsg.textContent = 'Could not switch cameras on this phone.';
+    }
+  });
 
   // ---------- Host: merge guest audio into the video (FFmpeg, runs on this phone) ----------
   const mergeBtn = document.getElementById('btn-merge');
