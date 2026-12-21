@@ -94,7 +94,7 @@
   <p class="sub">Ask everyone to open PhoneCast, tap Join and enter this code.</p>
 
   <div class="code-box">
-    <small>Join code</small>
+    <small id="host-status">Join code</small>
     <div class="code" id="host-code">------</div>
   </div>
 
@@ -260,12 +260,20 @@
   function openHostChannel(code) {
     closeHostChannel();
     if (!sb) { hostMsg.textContent = 'No internet. Connect to Wi-Fi or data to host.'; return; }
+    document.getElementById('host-status').textContent = 'Join code · connecting…';
     hostChannel = sb.channel('phonecast-' + code, { config: { presence: { key: myId } } });
     hostChannel
       .on('presence', { event: 'sync' }, renderPhones)
       .on('broadcast', { event: 'uploaded' }, ({ payload }) => onGuestUploaded(payload))
       .subscribe(async status => {
-        if (status === 'SUBSCRIBED') await hostChannel.track({ role: 'host', name: 'Host' });
+        const label = document.getElementById('host-status');
+        if (status === 'SUBSCRIBED') {
+          await hostChannel.track({ role: 'host', name: 'Host' });
+          label.textContent = 'Join code · ready for phones';
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          label.textContent = 'Join code · not connected';
+          hostMsg.textContent = 'Connection problem. Check your internet, then tap Back and Host again.';
+        }
       });
   }
   function closeHostChannel() {
@@ -526,14 +534,20 @@
         .on('broadcast', { event: 'stop' }, () => stopMic())
         .subscribe(async status => {
           if (status === 'SUBSCRIBED') await guestChannel.track({ role: 'guest', id: myId, name, state: 'ready' });
+          if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !settled) {
+            settled = true;
+            leaveSession();
+            joinErr.textContent = 'Could not connect. Check your internet and try again.';
+            resolve(false);
+          }
         });
       setTimeout(() => {
         if (settled) return;
         settled = true;
         leaveSession();
-        joinErr.textContent = 'No session found with that code. Check it with the host.';
+        joinErr.textContent = 'No session found with that code. Make sure the host screen says "ready for phones", then try again.';
         resolve(false);
-      }, 6000);
+      }, 15000);
     });
   }
 
