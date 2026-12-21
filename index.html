@@ -275,6 +275,7 @@
     hostChannel
       .on('presence', { event: 'sync' }, renderPhones)
       .on('broadcast', { event: 'uploaded' }, ({ payload }) => onGuestUploaded(payload))
+      .on('broadcast', { event: 'ping' }, ({ payload }) => hostChannel.send({ type: 'broadcast', event: 'pong', payload: { ...payload, th: Date.now() } }))
       .subscribe(async status => {
         const label = document.getElementById('host-status');
         if (status === 'SUBSCRIBED') {
@@ -468,9 +469,11 @@
       const norm = 'aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=mono';
       let filter = '[0:a]' + norm + '[h];';
       const labels = ['[h]'];
-      let maxSkew = 0;
+      let maxSkew = 0, maxRtt = 0;
       guests.forEach((g, i) => {
-        const off = Math.round(g.startedAt - hostStartedAt); // milliseconds
+        // guest start time converted to the host's clock, minus the host's start time (milliseconds)
+        const off = Math.round(g.startedAt + (g.clockOffset || 0) - hostStartedAt);
+        if (g.clockRtt) maxRtt = Math.max(maxRtt, g.clockRtt);
         maxSkew = Math.max(maxSkew, Math.abs(off));
         if (off >= 0) filter += '[' + (i + 1) + ':a]' + norm + ',adelay=' + off + '[g' + i + '];';
         else filter += '[' + (i + 1) + ':a]' + norm + ',atrim=start=' + (-off / 1000).toFixed(3) + ',asetpts=PTS-STARTPTS[g' + i + '];';
@@ -489,9 +492,9 @@
 
       const data = await f.readFile(out);
       showFile(mergedLink, new Blob([data.buffer], { type: mp4 ? 'video/mp4' : 'video/webm' }), 'phonecast-merged.' + (mp4 ? 'mp4' : 'webm'));
-      mergeMsg.textContent = maxSkew > 1500
-        ? 'Done, but the phone clocks differ by about ' + (maxSkew / 1000).toFixed(1) + ' s, so the audio may be slightly off. Clock sync will fix this.'
-        : 'Done. Your merged video is ready.';
+      mergeMsg.textContent = maxSkew > 3000
+        ? 'Done, but one phone started over 3 seconds from the video, so check that the sound lines up.'
+        : 'Done. Your merged video is ready' + (maxRtt ? ' (synced to within about ' + Math.max(10, Math.round(maxRtt / 2)) + ' ms).' : '.');
     } catch (e) {
       mergeMsg.textContent = 'The merge failed while ' + mergeStage + ': ' + (e && e.message ? e.message : String(e)) + ' Your video and audio files are still saved above.';
       console.error(e);
@@ -520,6 +523,7 @@
     if (ok) {
       resetStatus();
       show('status');
+      syncClock(8);
     }
   });
 
@@ -569,6 +573,7 @@
         })
         .on('broadcast', { event: 'start' }, ({ payload }) => startMic(payload))
         .on('broadcast', { event: 'stop' }, () => stopMic())
+        .on('broadcast', { event: 'pong' }, ({ payload }) => onPong(payload))
         .subscribe(async status => {
           if (status === 'SUBSCRIBED') await guestChannel.track({ role: 'guest', id: myId, name, state: 'ready' });
           if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') && !settled) {
@@ -586,6 +591,26 @@
         resolve(false);
       }, 15000);
     });
+  }
+
+  // Clock sync: how far is the host's clock from this phone's? (host time = this phone's time + clockOffset)
+  let clockOffset = 0, clockRtt = Infinity;
+  function onPong(p) {
+    if (!p || p.id !== myId) return;
+    const t1 = Date.now();
+    const rtt = t1 - p.t0;
+    if (rtt < clockRtt) { // the fastest round trip is the most trustworthy
+      clockRtt = rtt;
+      clockOffset = p.th - (p.t0 + t1) / 2;
+    }
+  }
+  async function syncClock(rounds) {
+    clockRtt = Infinity;
+    for (let i = 0; i < rounds; i++) {
+      if (!guestChannel) return;
+      guestChannel.send({ type: 'broadcast', event: 'ping', payload: { id: myId, t0: Date.now() } });
+      await new Promise(r => setTimeout(r, 250));
+    }
   }
 
   function startMic(payload) {
@@ -613,6 +638,7 @@
     joinTimer.start();
     keepAwake();
     setGuestState('recording');
+    syncClock(6); // refresh in the background
   }
 
   function stopMic() {
@@ -650,7 +676,8 @@
     setGuestState('uploaded');
     if (guestChannel) guestChannel.send({
       type: 'broadcast', event: 'uploaded',
-      payload: { id: myId, name: guestName, path, ext, hostTime: hostTimeAtStart, startedAt: micStartedAt, stoppedAt: micStoppedAt }
+      payload: { id: myId, name: guestName, path, ext, hostTime: hostTimeAtStart, startedAt: micStartedAt, stoppedAt: micStoppedAt,
+        clockOffset: Math.round(clockOffset), clockRtt: isFinite(clockRtt) ? Math.round(clockRtt) : null }
     });
   }
 
