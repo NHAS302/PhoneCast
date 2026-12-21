@@ -383,23 +383,36 @@
   async function loadFFmpeg() {
     if (ffmpeg) return ffmpeg;
     const ffBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/ffmpeg@0.12.10/dist/umd';
-    const coreBase = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/umd';
+    const coreRoot = 'https://cdn.jsdelivr.net/npm/@ffmpeg/core@0.12.6/dist/';
     mergeStage = 'loading ffmpeg.js';
-    await loadScript(ffBase + '/ffmpeg.js');
+    if (!window.FFmpegWASM) await loadScript(ffBase + '/ffmpeg.js');
     mergeStage = 'loading the helper script';
-    await loadScript('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/umd/index.js');
+    if (!window.FFmpegUtil) await loadScript('https://cdn.jsdelivr.net/npm/@ffmpeg/util@0.12.1/dist/umd/index.js');
     const U = window.FFmpegUtil;
-    mergeStage = 'creating the merge engine';
-    const f = new window.FFmpegWASM.FFmpeg();
-    f.on('log', ({ message }) => { lastLogs.push(message); if (lastLogs.length > 8) lastLogs.shift(); });
+
     mergeStage = 'downloading the merge engine';
-    await f.load({
-      coreURL: await U.toBlobURL(coreBase + '/ffmpeg-core.js', 'text/javascript'),
-      wasmURL: await U.toBlobURL(coreBase + '/ffmpeg-core.wasm', 'application/wasm'),
-      classWorkerURL: await U.toBlobURL(ffBase + '/814.ffmpeg.js', 'text/javascript')
-    });
-    ffmpeg = f;
-    return f;
+    const workerURL = await U.toBlobURL(ffBase + '/814.ffmpeg.js', 'text/javascript');
+    const wasmURL = await U.toBlobURL(coreRoot + 'umd/ffmpeg-core.wasm', 'application/wasm'); // same file for both builds
+
+    // Try the module build of the engine first, then the classic one
+    const errors = [];
+    for (const flavor of ['esm', 'umd']) {
+      let f = null;
+      try {
+        mergeStage = 'downloading the merge engine (' + flavor + ')';
+        const coreURL = await U.toBlobURL(coreRoot + flavor + '/ffmpeg-core.js', 'text/javascript');
+        f = new window.FFmpegWASM.FFmpeg();
+        f.on('log', ({ message }) => { lastLogs.push(message); if (lastLogs.length > 8) lastLogs.shift(); });
+        mergeStage = 'starting the merge engine (' + flavor + ')';
+        await f.load({ coreURL, wasmURL, classWorkerURL: workerURL });
+        ffmpeg = f;
+        return f;
+      } catch (e) {
+        errors.push(flavor + ': ' + (e && e.message ? e.message : String(e)));
+        try { if (f) f.terminate(); } catch (_) {}
+      }
+    }
+    throw new Error(errors.join(' | '));
   }
 
   mergeBtn.addEventListener('click', async () => {
